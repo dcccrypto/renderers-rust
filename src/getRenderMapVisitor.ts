@@ -7,23 +7,29 @@ import {
 import { addToRenderMap, createRenderMap, mergeRenderMaps } from '@codama/fragments';
 import { camelCase, pascalCase, snakeCase } from '@codama/fragments/casing';
 import {
+    bytesValueNode,
     CODAMA_VERSION,
+    ConstantPdaSeedNode,
     getAllAccounts,
     getAllDefinedTypes,
     getAllInstructionsWithSubs,
     getAllPrograms,
     getCodamaVersionMajor,
     InstructionNode,
+    IntegerTypeNode,
     isNode,
     isNodeFilter,
     ProgramNode,
     StructFieldTypeNode,
     structTypeNode,
+    TypeNode,
 } from '@codama/nodes';
 import {
     extendVisitor,
+    getLastNodeFromPath,
     interceptFirstVisitVisitor,
     LinkableDictionary,
+    NodePath,
     NodeStack,
     pipe,
     recordLinkablesOnFirstVisitVisitor,
@@ -39,8 +45,10 @@ import {
     assertValidRenderedAttributes,
     CargoDependencies,
     Fragment,
+    getBytesFromBytesValueNode,
     getDiscriminatorConstants,
     getImportFromFactory,
+    getStringLiteral,
     getTraitsFromNodeFactory,
     LinkOverrides,
     render,
@@ -98,7 +106,8 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
 
                     // Seeds.
                     const seedsImports = new ImportMap();
-                    const pda = node.pda ? linkables.get([...stack.getPath(), node.pda]) : undefined;
+                    const pdaPath = node.pda ? linkables.getPath([...stack.getPath(), node.pda]) : undefined;
+                    const pda = pdaPath ? getLastNodeFromPath(pdaPath) : undefined;
                     const pdaSeeds = pda?.seeds ?? [];
                     const seeds = pdaSeeds.map(seed => {
                         if (isNode(seed, 'variablePdaSeedNode')) {
@@ -109,10 +118,11 @@ export function getRenderMapVisitor(options: GetRenderMapOptions = {}) {
                         if (isNode(seed.value, 'programIdValueNode')) {
                             return seed;
                         }
-                        const seedManifest = visit(seed.type, typeManifestVisitor);
-                        const valueManifest = renderValueNode(seed.value, getImportFrom, true);
-                        seedsImports.mergeWith(valueManifest.imports);
-                        return { ...seed, resolvedType: seed.type, typeManifest: seedManifest, valueManifest };
+                        const valueManifest = {
+                            imports: new ImportMap(),
+                            render: renderConstantPdaSeed(seed, [...(pdaPath ?? stack.getPath()), seed]),
+                        };
+                        return { ...seed, resolvedType: seed.type, valueManifest };
                     });
                     const hasVariableSeeds = pdaSeeds.filter(isNodeFilter('variablePdaSeedNode')).length > 0;
                     const constantSeeds = seeds
@@ -385,4 +395,127 @@ function getConflictsForInstructionAccountsAndArgs(instruction: InstructionNode)
     ];
     const duplicates = allNames.filter((e, i, a) => a.indexOf(e) !== i);
     return [...new Set(duplicates)];
+}
+
+function unwrapConstantSeedType(type: TypeNode): TypeNode {
+    if (
+        isNode(type, ['dateTimeTypeNode', 'durationTypeNode', 'fixedPointTypeNode']) &&
+        (type.transforms ?? []).length === 0
+    ) {
+        return type.number;
+    }
+    return type;
+}
+
+function isIntegerInRange(value: string, format: Exclude<IntegerTypeNode['format'], 'shortU16'>): boolean {
+    const integer = BigInt(value);
+    const bits = BigInt(format.slice(1));
+    if (format.startsWith('u')) {
+        return integer >= 0n && integer <= (1n << bits) - 1n;
+    }
+    const bound = 1n << (bits - 1n);
+    return integer >= -bound && integer <= bound - 1n;
+}
+
+function encodeShortU16(value: string, path: NodePath): number[] {
+    const number = Number(value);
+    if (!Number.isInteger(number) || number < 0 || number > 0xffff) {
+        throw new CodamaError(CODAMA_ERROR__RENDERERS__UNSUPPORTED_NODE, { path });
+    }
+    const bytes: number[] = [];
+    let remaining = number;
+    for (;;) {
+        let byte = remaining & 0x7f;
+        remaining >>= 7;
+        if (remaining === 0) {
+            bytes.push(byte);
+            return bytes;
+        }
+        byte |= 0x80;
+        bytes.push(byte);
+    }
+}
+
+function renderConstantPdaSeed(seed: ConstantPdaSeedNode, path: NodePath): string {
+    const seedType = unwrapConstantSeedType(seed.type);
+    const transforms = 'transforms' in seedType ? (seedType.transforms ?? []) : [];
+
+    if (isNode(seedType, 'bytesTypeNode') && isNode(seed.value, 'bytesValueNode')) {
+        const bytes = getBytesFromBytesValueNode(seed.value);
+        const isValidTransform =
+            transforms.length === 0 ||
+            (transforms.length === 1 &&
+                isNode(transforms[0], 'fixedSizeTransformNode') &&
+                transforms[0].size === bytes.length);
+        if (!isValidTransform) {
+            throw new CodamaError(CODAMA_ERROR__RENDERERS__UNSUPPORTED_NODE, { path });
+        }
+        return `&[${Array.from(bytes).join(', ')}]`;
+    }
+
+    if (transforms.length > 0) {
+        throw new CodamaError(CODAMA_ERROR__RENDERERS__UNSUPPORTED_NODE, { path });
+    }
+
+    if (isNode(seedType, 'stringTypeNode') && isNode(seed.value, 'stringValueNode')) {
+        if (seedType.encoding === 'utf8') {
+            return `${getStringLiteral(seed.value.string)}.as_bytes()`;
+        }
+        const bytes = getBytesFromBytesValueNode(bytesValueNode(seedType.encoding, seed.value.string));
+        return `&[${Array.from(bytes).join(', ')}]`;
+    }
+
+    if (isNode(seedType, 'integerTypeNode') && isNode(seed.value, 'integerValueNode')) {
+        if (seedType.format === 'shortU16') {
+            return `&[${encodeShortU16(seed.value.value, path).join(', ')}]`;
+        }
+        if (!isIntegerInRange(seed.value.value, seedType.format)) {
+            throw new CodamaError(CODAMA_ERROR__RENDERERS__UNSUPPORTED_NODE, { path });
+        }
+        const byteFunction = seedType.endian === 'be' ? 'to_be_bytes' : 'to_le_bytes';
+        const literal = `${seed.value.value}${seedType.format}`;
+        const receiver = seed.value.value.startsWith('-') ? `(${literal})` : literal;
+        return `&${receiver}.${byteFunction}()`;
+    }
+
+    if (isNode(seedType, 'floatTypeNode') && isNode(seed.value, 'floatValueNode')) {
+        const byteFunction = seedType.endian === 'be' ? 'to_be_bytes' : 'to_le_bytes';
+        const formatted = /^-?\d+$/.test(seed.value.value) ? `${seed.value.value}.0` : seed.value.value;
+        const literal = `${formatted}${seedType.format}`;
+        const receiver = seed.value.value.startsWith('-') ? `(${literal})` : literal;
+        return `&${receiver}.${byteFunction}()`;
+    }
+
+    if (isNode(seedType, 'booleanTypeNode') && isNode(seed.value, 'booleanValueNode')) {
+        const bit = seed.value.boolean ? '1' : '0';
+        if (seedType.size.format === 'u8' || seedType.size.format === 'shortU16') {
+            return `&[${bit}]`;
+        }
+        const byteFunction = seedType.size.endian === 'be' ? 'to_be_bytes' : 'to_le_bytes';
+        return `&${bit}${seedType.size.format}.${byteFunction}()`;
+    }
+
+    if (isNode(seedType, 'publicKeyTypeNode') && isNode(seed.value, 'publicKeyValueNode')) {
+        return `&solana_address::address!(${getStringLiteral(seed.value.publicKey)}).to_bytes()`;
+    }
+
+    if (
+        isNode(seedType, 'arrayTypeNode') &&
+        isNode(seedType.count, 'fixedCountNode') &&
+        isNode(seedType.item, 'integerTypeNode') &&
+        seedType.item.format === 'u8' &&
+        (seedType.item.transforms ?? []).length === 0 &&
+        isNode(seed.value, 'arrayValueNode')
+    ) {
+        const items = seed.value.items ?? [];
+        if (
+            items.length === seedType.count.value &&
+            items.every(isNodeFilter('integerValueNode')) &&
+            items.every(item => isIntegerInRange(item.value, 'u8'))
+        ) {
+            return `&[${items.map(item => item.value).join(', ')}]`;
+        }
+    }
+
+    throw new CodamaError(CODAMA_ERROR__RENDERERS__UNSUPPORTED_NODE, { path });
 }
